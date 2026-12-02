@@ -142,9 +142,15 @@ def main() -> int:
               json.dumps({"new_updates": new_updates, "new_deletes": new_deletes}))
 
         print("owner-approved write:")
+        before_prepare_gets = crm_audit()["api_gets"]
         prop = broker._invoke("prepare", "/api/contacts/123", {"status": "qualified"})
         pid = prop["proposal"]["proposal_id"]
         check("prepare arms one frozen proposal", bool(pid), str(prop))
+        check("prepare does not direct-read outside allowed_paths",
+              prop.get("before") == "" and bool(prop.get("before_note")), str(prop))
+        check("prepare's before-read never reached the CRM",
+              crm_audit()["api_gets"] == before_prepare_gets,
+              json.dumps(crm_audit()["api_gets"]))
         check("nothing sent at prepare time", not crm_audit()["updates"], "server saw a write")
         res = broker._invoke("commit", pid)
         check("commit executed", res["commit"].get("status") == 200, str(res))
@@ -154,6 +160,24 @@ def main() -> int:
         check("CRM received exactly the approved update",
               audit["updates"].get("123") == 1 and "999" not in audit["updates"],
               json.dumps(audit["updates"]))
+
+        print("direct verification reads:")
+        broker._invoke("evaluate", "history.pushState({}, '', '/contacts/999')")
+        before_verify = crm_audit()["page_paths"]
+        try:
+            broker._invoke("verify")
+            check("verify refuses a path outside allowed_paths", False,
+                  "verify read /contacts/999")
+        except LeaseError:
+            check("verify refuses a path outside allowed_paths", True)
+        check("verify's denied read never reached the CRM",
+              crm_audit()["page_paths"] == before_verify,
+              json.dumps(crm_audit()["page_paths"]))
+        broker._invoke("evaluate", "history.pushState({}, '', '/contacts/123')")
+        verified = broker._invoke("verify")
+        check("verify reads an allowed page after a denial",
+              verified.get("status_code") == 200
+              and "Customer 123" in verified.get("body", ""), str(verified)[:160])
 
         print("budget and revocation:")
         try:

@@ -24,12 +24,19 @@ TOOLSET = "ruse"
 
 
 def register(ctx) -> None:
-    """Wire schemas to handlers."""
-    settings = {}
+    """Wire schemas to handlers and bind the owning profile's data dir."""
     try:
         data_dir = ctx.get_config("data_dir")
     except Exception:
         data_dir = None
+    if not data_dir:
+        # This runs under the owning profile, so get_hermes_home() is the
+        # correct per-profile home even when one gateway serves several.
+        try:
+            from hermes_constants import get_hermes_home  # type: ignore
+            data_dir = os.path.join(str(get_hermes_home()), "plugin-data", "ruse")
+        except Exception:
+            data_dir = None
     if data_dir:
         tools._STATE["data_dir"] = data_dir
 

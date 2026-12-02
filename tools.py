@@ -20,66 +20,31 @@ import broker as broker_mod  # noqa: E402
 _STATE: Dict[str, Any] = {"broker": None, "data_dir": None}
 
 
-def _config_data_dir() -> str | None:
-    """Read plugins.entries.ruse.settings.data_dir from the Hermes config file directly.
+def _hermes_home() -> str | None:
+    """Resolve the owning profile's Hermes home.
 
-    ctx.get_config() isn't available in tool handlers (only args/kwargs), and the
-    plugin host child process may not inherit RUSE_DATA_DIR. Reading the config
-    file directly is the reliable fallback. Minimal indentation-based parse for
-    the specific section we need (no PyYAML dependency)."""
-    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
-    cfg_path = os.path.join(home, "config.yaml")
-    if not os.path.exists(cfg_path):
-        return None
+    ``get_hermes_home()`` is context-local, so a gateway serving several
+    profiles resolves the profile that owns this plugin rather than the
+    process-wide ``HERMES_HOME`` of whichever profile launched it. The
+    import only exists inside Hermes; standalone tests fall back below.
+    """
     try:
-        with open(cfg_path, encoding="utf-8") as fh:
-            lines = fh.readlines()
-    except Exception:
+        from hermes_constants import get_hermes_home  # type: ignore
+        return str(get_hermes_home())
+    except Exception:  # noqa: BLE001 — standalone tests / early boot
         return None
-    # Walk the tree: plugins -> entries -> ruse -> settings -> data_dir
-    section = None  # current section name at each indent level
-    indent_stack: list[tuple[int, str]] = []  # (indent, section)
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if ":" not in stripped:
-            continue
-        key, _, val = stripped.partition(":")
-        key = key.strip()
-        val = val.strip()
-        # Pop stack to current indent
-        while indent_stack and indent_stack[-1][0] >= indent:
-            indent_stack.pop()
-        if val == "":
-            # new section
-            indent_stack.append((indent, key))
-            if indent_stack == [(0, "plugins"), (2, "entries"), (4, "ruse"), (6, "settings")]:
-                section = "settings"
-            else:
-                section = None
-        else:
-            # leaf value
-            path = [s for _, s in indent_stack] + [key]
-            if path == ["plugins", "entries", "ruse", "settings", "data_dir"]:
-                return val.strip('"').strip("'")
-    return None
 
 
 def data_dir() -> str:
-    d = _STATE["data_dir"]
+    d = _STATE.get("data_dir")
     if d:
         return d
     env_d = os.environ.get("RUSE_DATA_DIR")
     if env_d:
         return env_d
-    cfg_d = _config_data_dir()
-    if cfg_d:
-        return cfg_d
-    # Derive from the active Hermes profile, not a hardcoded ~/.hermes path:
-    # every profile gets its own lease, receipt and browser-profile store.
-    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    # register() normally sets _STATE from the owning profile. This fallback
+    # is for standalone tests and early boot only.
+    home = _hermes_home() or os.path.expanduser("~/.hermes")
     return os.path.join(home, "plugin-data", "ruse")
 
 
@@ -203,17 +168,8 @@ def ruse_commit(args: dict, **kwargs) -> str:
 
 
 def ruse_verify(args: dict, **kwargs) -> str:
-    def _verify(state):
-        page, session = state.st["page"], state.st["session"]
-        if page is None or session is None:
-            raise RuntimeError("not connected")
-        origin = session.spec["browser"]["allowed_origins"][0]
-        from urllib.parse import urlparse
-        path = urlparse(page.url).path
-        r = page.request.get(origin + path)
-        return {"url": page.url, "status_code": r.status, "body": r.text()[:400]}
     try:
-        return _json(_broker()._invoke(_verify))
+        return _json(_broker()._invoke("verify"))
     except Exception as exc:  # noqa: BLE001
         return _json({"ok": False, "error": str(exc)})
 

@@ -24,8 +24,43 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from lease import LeaseSession, load_lease, Decision, LeaseError
+
+# ---------------------------------------------------------------- urls
+
+
+def lease_url(origin: str, path: str) -> str:
+    """Build a URL on ``origin`` and reject paths that could change it.
+
+    Model-supplied paths are never concatenated blindly. An absolute URL, a
+    protocol-relative ``//host`` path, a backslash/control-character trick, or
+    anything that fails to resolve back to the lease origin is refused before
+    it can reach Playwright or the network.
+    """
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise LeaseError("path must start with '/' — absolute URLs and host "
+                         "changes are not accepted")
+    if path.startswith("//"):
+        raise LeaseError("path must not start with '//' — that would change "
+                         "the request origin")
+    if any(ch in path for ch in ("\\", "\r", "\n", "\x00")):
+        raise LeaseError("path contains a character that can change the URL origin")
+    base = urlsplit(origin)
+    if not base.scheme or not base.netloc:
+        raise LeaseError(f"lease origin is not an absolute URL: {origin!r}")
+    candidate = urlunsplit((base.scheme, base.netloc, path, "", ""))
+    parsed = urlsplit(candidate)
+    try:
+        same_origin = (parsed.scheme, parsed.hostname, parsed.port) == (
+            base.scheme, base.hostname, base.port)
+    except ValueError:
+        same_origin = False
+    if not same_origin:
+        raise LeaseError("path changes the lease origin")
+    return candidate
+
 
 # ---------------------------------------------------------------- commands
 
@@ -228,10 +263,11 @@ class _State:
         if page is None or session is None:
             raise LeaseError("not connected")
         origin = session.spec["browser"]["allowed_origins"][0]
-        d = session.decide("GET", origin + path)
+        url = lease_url(origin, path)
+        d = session.decide("GET", url)
         if not d.allowed:
             raise LeaseError(f"navigate denied: {d.reason}")
-        page.goto(origin + path, wait_until="load")
+        page.goto(url, wait_until="load")
         return {"url": page.url, "title": page.title()}
 
     def inspect(self) -> Dict[str, Any]:
@@ -247,26 +283,74 @@ class _State:
             "h1,p", "els => els.slice(0,12).map(e => e.innerText.trim()).filter(Boolean)")
         return {"url": page.url, "title": page.title(), "headings": headings, "fields": fields}
 
+    def _lease_read(self, origin: str, path: str, limit: int = 400) -> tuple[str, str, int]:
+        """A direct API read that still goes through the lease decision.
+
+        ``page.request`` shares the profile's cookies but bypasses Playwright
+        route handlers, so every call here is checked with ``session.decide``
+        and recorded as an allow/deny receipt before it is sent.
+        """
+        session = self.st["session"]
+        if session is None:
+            raise LeaseError("not connected")
+        url = lease_url(origin, path)
+        d = session.decide("GET", url)
+        self.receipt({"event": "allow" if d.allowed else "deny", "method": "GET",
+                      "url": url, "rule": d.rule, "reason": d.reason,
+                      "via": "direct-read"})
+        if not d.allowed:
+            raise LeaseError(f"direct read denied: {d.reason}")
+        page = self.st["page"]
+        if page is None:
+            raise LeaseError("not connected")
+        # Do not follow redirects: every hop would otherwise bypass decide().
+        r = page.request.get(url, max_redirects=0)
+        return r.text()[:limit], url, r.status
+
+    def verify(self) -> Dict[str, Any]:
+        """Re-read the current page through a lease-checked direct request."""
+        page, session = self.st["page"], self.st["session"]
+        if page is None or session is None:
+            raise LeaseError("not connected")
+        origin = session.spec["browser"]["allowed_origins"][0]
+        base, current = urlsplit(origin), urlsplit(page.url)
+        try:
+            same_origin = (current.scheme, current.hostname, current.port) == (
+                base.scheme, base.hostname, base.port)
+        except ValueError:
+            same_origin = False
+        if not same_origin:
+            raise LeaseError("current page is not on the lease origin")
+        body, url, status = self._lease_read(origin, current.path or "/")
+        return {"url": page.url, "status_code": status, "body": body,
+                "read_url": url}
+
     def prepare(self, path: str, body: Dict[str, Any], method: str = "POST") -> Dict[str, Any]:
         session = self.st["session"]
         if session is None:
             raise LeaseError("not connected")
         origin = session.spec["browser"]["allowed_origins"][0]
-        before = ""
-        page = self.st["page"]
-        if page is not None:
-            try:
-                r = page.request.get(origin + path)
-                before = r.text()[:400]
-            except Exception:
-                pass
+        url = lease_url(origin, path)
         proposal = session.prepare(method, origin, path, body)
+        # The "before" read uses page.request, which bypasses route handlers.
+        # Run it only after prepare() has accepted the proposal and only if the
+        # lease allows the GET; otherwise skip it instead of reading a path the
+        # model is not entitled to see.
+        before = ""
+        before_note: Optional[str] = None
+        try:
+            before, _, _ = self._lease_read(origin, path)
+        except Exception as exc:  # noqa: BLE001 — a read failure must not undo prepare
+            before_note = str(exc)
         self.receipt({"event": "prepare", "proposal_id": proposal.proposal_id,
-                      "url": f"{origin}{path}", "method": method, "body": body,
+                      "url": url, "method": method, "body": body,
                       "commits_left_after_commit": session.commits_left - 1})
-        return {"proposal": proposal.as_dict(), "before": before,
-                "commits_left": session.commits_left,
-                "note": "Nothing sent yet. ruse_commit executes exactly this request, once."}
+        result = {"proposal": proposal.as_dict(), "before": before,
+                  "commits_left": session.commits_left,
+                  "note": "Nothing sent yet. ruse_commit executes exactly this request, once."}
+        if before_note:
+            result["before_note"] = before_note
+        return result
 
     def commit(self, proposal_id: str) -> Dict[str, Any]:
         session, page = self.st["session"], self.st["page"]
@@ -276,7 +360,7 @@ class _State:
         if armed is None or armed.proposal_id != proposal_id:
             raise LeaseError("no such armed proposal (prepare first; "
                              "commit cannot invent its own request)")
-        url = f"{armed.origin}{armed.path}"
+        url = lease_url(armed.origin, armed.path)
         body_json = json.dumps(armed.body)
         resp = page.evaluate(
             """async ({url, method, body}) => {
@@ -293,12 +377,11 @@ class _State:
         verify_path = w.get("verify_path") or (armed.path.replace("/api/", "/", 1)
                                                if "/api/" in armed.path else armed.path)
         try:
-            after = page.request.get(f"{armed.origin}{verify_path}")
-            after_text = after.text()[:400]
+            after_text, _, after_status = self._lease_read(armed.origin, verify_path)
             result["after"] = after_text
-            result["verified"] = (after.status == 200 and
+            result["verified"] = (after_status == 200 and
                                   any(str(v) in after_text for v in armed.body.values()))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — keep the commit result if re-read fails
             result["after"] = f"verify read failed: {exc}"
             result["verified"] = False
         self.receipt({"event": "commit", "proposal_id": proposal_id, "url": url,

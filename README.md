@@ -110,14 +110,18 @@ evidence. `tests/test_e2e.py` (real Chrome, real fixture):
   CRM's own log shows **zero mutating requests arrived**;
 * the owner-approved write is prepared (nothing sent), committed once, and
   verified by re-reading the record;
+* direct API reads (`prepare`'s before-read, commit verification, `ruse_verify`)
+  are lease-checked and receipted too — a path outside `allowed_paths` never
+  reaches the server, even though `page.request` bypasses route handlers;
 * a replayed commit, a second commit, and any post-revocation operation are
   refused — the server still saw exactly one write;
 * receipts record every allow and deny decision.
 
 ```bash
 python3 tests/test_lease.py   # 32 decision-matrix tests, no browser needed
-python3 tests/test_plugin_surface.py  # 45 plugin registration + containment tests
-python3 tests/test_e2e.py     # 24 end-to-end tests against real Chrome
+python3 tests/test_plugin_surface.py  # 47 plugin registration, data-dir and containment tests
+python3 tests/test_direct_reads.py    # 19 direct-request gating tests
+python3 tests/test_e2e.py     # 29 end-to-end tests against real Chrome
 ```
 
 ## Honest limitations
@@ -141,7 +145,8 @@ hermes plugins install HillaryIkhais/Ruse
 ```
 
 Then create a lease file under `plugin-data/ruse/leases/` (the directory follows
-the active `HERMES_HOME` profile, or `plugins.entries.ruse.settings.data_dir`).
+the owning profile's `hermes_constants.get_hermes_home()`, or
+`plugins.entries.ruse.settings.data_dir`).
 The model cannot create leases — placing a lease file is itself the owner's
 grant. Leases are plain JSON with structure validation; there is no
 cryptographic signature verification — the owner's act of placing the lease

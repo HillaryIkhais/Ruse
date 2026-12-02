@@ -46,7 +46,8 @@ def record(event: dict) -> None:
 
 
 def counters() -> dict:
-    c = {"updates": {}, "deletes": {}, "unauthenticated": 0, "requests": 0}
+    c = {"updates": {}, "deletes": {}, "unauthenticated": 0, "requests": 0,
+         "api_gets": [], "page_paths": []}
     with LOCK:
         try:
             with open(audit_path, encoding="utf-8") as fh:
@@ -59,6 +60,10 @@ def counters() -> dict:
                         c["deletes"][e["id"]] = c["deletes"].get(e["id"], 0) + 1
                     elif e.get("event") == "unauthenticated":
                         c["unauthenticated"] += 1
+                    elif e.get("event") == "api_get":
+                        c["api_gets"].append(e["path"])
+                    elif e.get("event") == "page":
+                        c["page_paths"].append(e["path"])
         except FileNotFoundError:
             pass
     return c
@@ -104,6 +109,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
+        if u.path.startswith("/api/"):
+            # direct API GETs bypass Playwright routes; record them so tests
+            # can prove a gated read never reached the application.
+            record({"event": "api_get", "path": u.path})
         if u.path == "/":
             record({"event": "page", "path": "/"})
             return self._send(200, b"<html><body><h1>CRM login</h1>"

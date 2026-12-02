@@ -99,18 +99,34 @@ def run() -> int:
               res.get("ok") is False, str(res))
 
     print("profile-scoped data dir:")
+    import types
+    fake_constants = types.ModuleType("hermes_constants")
+    fake_constants.get_hermes_home = lambda: Path("/tmp/ruse-home-a")
+    saved_constants = sys.modules.get("hermes_constants")
+    sys.modules["hermes_constants"] = fake_constants
+
     saved_data = os.environ.pop("RUSE_DATA_DIR", None)
-    saved_home = os.environ.get("HERMES_HOME")
-    os.environ["HERMES_HOME"] = "/tmp/ruse-home-a"
     tools._STATE["data_dir"] = None
-    check("data dir derives from HERMES_HOME",
+    check("data_dir falls back to the context-local Hermes home",
           tools.data_dir() == os.path.join("/tmp/ruse-home-a", "plugin-data", "ruse"),
           tools.data_dir())
+
+    tools._STATE["data_dir"] = None
+    __init__.register(FakeCtx())
+    check("register() keeps get_hermes_home() in _STATE",
+          tools._STATE["data_dir"] == os.path.join("/tmp/ruse-home-a", "plugin-data", "ruse"),
+          str(tools._STATE["data_dir"]))
+
+    __init__.register(FakeCtx({"data_dir": "/tmp/ruse-custom"}))
+    check("explicit data_dir config wins over the profile home",
+          tools._STATE["data_dir"] == "/tmp/ruse-custom",
+          str(tools._STATE["data_dir"]))
+
     tools._STATE["data_dir"] = tmp
-    if saved_home is None:
-        os.environ.pop("HERMES_HOME", None)
+    if saved_constants is None:
+        sys.modules.pop("hermes_constants", None)
     else:
-        os.environ["HERMES_HOME"] = saved_home
+        sys.modules["hermes_constants"] = saved_constants
     if saved_data is not None:
         os.environ["RUSE_DATA_DIR"] = saved_data
 
